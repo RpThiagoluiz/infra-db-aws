@@ -1,0 +1,99 @@
+name: 'Terraform CI/CD'
+
+on:
+  pull_request:
+    branches:
+      - main
+      - qa
+      - develop
+  
+  push:
+    branches:
+      - main
+      - qa
+      - develop
+
+jobs:
+  terraform:
+    name: 'Terraform Plan/Apply'
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Init
+        id: init
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET_NAME="tfstate-tech-challange-${ACCOUNT_ID}"
+          REGION="us-east-1"
+          DYNAMODB_TABLE_NAME="terraform-state-lock-tech-challange"
+
+          terraform init \
+            -input=false \
+            -no-color \
+            -backend-config="bucket=${BUCKET_NAME}" \
+            -backend-config="key=global/terraform.tfstate" \
+            -backend-config="region=${REGION}" \
+            -backend-config="dynamodb_table=${DYNAMODB_TABLE_NAME}" \
+            -backend-config="encrypt=true"
+
+      - name: Select Terraform Workspace
+        id: workspace
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BRANCH_NAME=${{ github.base_ref }}
+          else
+            BRANCH_NAME=${{ github.ref_name }}
+          fi
+          
+          echo "Branch detectada: $BRANCH_NAME"
+          
+          # Mapeia nomes de branch para workspaces Terraform
+          case "$BRANCH_NAME" in
+            develop) WORKSPACE="dev" ;;
+            main) WORKSPACE="main" ;;
+            qa) WORKSPACE="qa" ;;
+            *) WORKSPACE="$BRANCH_NAME" ;; # fallback
+          esac
+      
+          echo "Workspace: $WORKSPACE"
+          terraform workspace select "$WORKSPACE" || terraform workspace new "$WORKSPACE"
+
+      - name: Set Terraform Variables
+        run: |
+          # Nome do projeto = nome do repositório
+          REPO_NAME=$(echo "${GITHUB_REPOSITORY}" | cut -d'/' -f2)
+          echo "TF_VAR_project_name=$REPO_NAME" >> $GITHUB_ENV
+
+          # Nome de usuário do banco = secret
+          echo "TF_VAR_db_username=${{ secrets.DB_USERNAME }}" >> $GITHUB_ENV
+
+          # Senha do banco = secret
+          echo "TF_VAR_db_password=${{ secrets.DB_PASSWORD }}" >> $GITHUB_ENV
+
+      - name: Terraform Validate
+        run: terraform validate -no-color
+      
+      - name: Terraform Plan
+        id: plan
+        run: terraform plan -no-color -input=false
+
+      - name: Terraform Apply
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qa' || github.ref == 'refs/heads/develop')
+        run: terraform apply -auto-approve -input=false -no-color
